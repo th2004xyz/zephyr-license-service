@@ -1,0 +1,22 @@
+# ============================================================
+# Zephyr License Service — Cloudflare Workers Configuration
+# ============================================================
+name = "zephyr-license-service"
+main = "src/index.ts"
+compatibility_date = "2026-07-27"
+
+# KV namespace for storing activated emails
+# Usage: bind to EMAILS_KV for read/write access
+# How to create: 
+#   1. Go to Cloudflare Dashboard → Workers & Pages → KV
+#   2. Create a new namespace named "ZEPHYR_EMAILS_KV"
+#   3. Copy the namespace ID and paste below
+#   4. Then run: wrangler kv namespace create ZEPHYR_EMAILS_KV
+#      (Or create via Dashboard and manually paste ID here)
+[[kv_namespaces]]
+binding = "EMAILS_KV"
+id = "98f8223fb0d441ff9c60a20f79eb98a2"   # ← TODO: Replace with actual KV namespace ID
+
+# Secrets (set via `wrangler secret put`):
+#   LICENSE_PRIVATE_KEY  — ES256 private key (PKCS#8 PEM)
+#   RESEND_API_KEY       — Resend API key for sending emails

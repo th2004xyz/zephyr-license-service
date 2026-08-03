@@ -102,6 +102,9 @@ const LIFETIME_DURATION_SECONDS = 50 * 365 * 24 * 60 * 60;
 /** Paddle-Signature 时间戳容差（秒）——官方 SDK 默认 5 秒，防重放攻击 */
 const PADDLE_SIGNATURE_TOLERANCE_SECONDS = 5;
 
+/** Webhook 幂等去重键 TTL：30 天（秒），覆盖 Paddle 的网络重试窗口 */
+const PADDLE_IDEMPOTENCY_TTL_SECONDS = 30 * 24 * 60 * 60;
+
 /** 占位价格 ID —— 收到真实 Paddle 价格 ID 后在 wrangler.toml [vars] 替换 */
 const PADDLE_PRICE_MONTHLY_PLACEHOLDER = 'pri_monthly_placeholder';
 const PADDLE_PRICE_YEARLY_PLACEHOLDER = 'pri_yearly_placeholder';
@@ -311,6 +314,32 @@ async function getSigningKey(env: Env) {
   return privateKeyCache;
 }
 
+// ============================================================
+// Paddle webhook 辅助函数
+// ============================================================
+
+/**
+ * 业务逻辑【全部成功之后】写入 webhook 幂等去重键。
+ * key 格式：processed:${eventId}，TTL 30 天。
+ * 写失败仅记日志，不阻断响应（极端情况下宁可极小概率重复处理）。
+ */
+async function markEventProcessed(
+  env: Env,
+  eventId: string,
+  eventType: string,
+  plan: 'monthly' | 'yearly' | 'lifetime' | null,
+): Promise<void> {
+  try {
+    await env.WEBHOOK_EVENTS_KV.put(
+      `processed:${eventId}`,
+      JSON.stringify({ eventId, eventType, plan, processedAt: Date.now() }),
+      { expirationTtl: PADDLE_IDEMPOTENCY_TTL_SECONDS },
+    );
+  } catch (err) {
+    console.error('[webhook-paddle] idempotency put failed:', eventId, err);
+  }
+}
+
 // ---- Hono App ----
 
 const app = new Hono<{ Bindings: Env }>();
@@ -498,7 +527,24 @@ app.post('/webhook/paddle', async (c) => {
     return c.json({ error: 'Invalid event payload' }, 400);
   }
 
-  // ---- 4. 按事件类型分流：识别订阅 vs 终身版 ----
+  // ---- 4. 幂等检查（验签后、业务逻辑前；存在 → 直接 200 不重复执行） ----
+  const idemKey = `processed:${eventId}`;
+  let isDuplicate = false;
+  try {
+    const processed = await env.WEBHOOK_EVENTS_KV.get(idemKey);
+    if (processed) {
+      isDuplicate = true;
+    }
+  } catch (err) {
+    // KV 读失败不阻断主流程：宁可极小概率重复处理，也不让正常支付挂掉
+    console.error('[webhook-paddle] idempotency get failed:', eventId, err);
+  }
+  if (isDuplicate) {
+    console.log('[webhook-paddle] duplicate event, already processed:', eventId);
+    return c.json({ received: true, duplicate: true, message: 'OK (duplicate)' });
+  }
+
+  // ---- 5. 按事件类型分流：识别订阅 vs 终身版 ----
   // Paddle Billing 下 transaction.completed 同时覆盖两类交易：
   //   - 一次性购买（无 subscription_id）→ 终身版
   //   - 订阅的首笔支付/续费（有 subscription_id）→ 月付/年付
@@ -570,20 +616,12 @@ app.post('/webhook/paddle', async (c) => {
     });
   } catch (err) {
     console.error('[webhook-paddle] license issuance failed:', eventId, plan, err);
-    // 删除幂等键，允许 Paddle 重试该事件
-    await env.WEBHOOK_EVENTS_KV.delete(`paddle:evt:${eventId}`).catch(() => {});
+    // 不写去重键 → 允许 Paddle 重试该事件；重新签发新 Key
     return c.json({ error: 'License issuance failed' }, 500);
   }
 
-  // ---- 6. 记录幂等键（签发成功后落盘） ----
-  try {
-    await env.WEBHOOK_EVENTS_KV.put(
-      `paddle:evt:${eventId}`,
-      JSON.stringify({ eventId, eventType, plan, processedAt: Date.now() }),
-    );
-  } catch (err) {
-    console.error('[webhook-paddle] idempotency put failed:', eventId, err);
-  }
+  // ---- 6. 记录幂等键（业务全部成功后落盘；TTL 30 天） ----
+  await markEventProcessed(env, eventId, eventType, plan);
 
   // ---- 7. 发送"购买成功"邮件（不阻塞响应；waitUntil 确保邮件任务跑完不被回收） ----
   if (customerEmail) {

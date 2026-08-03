@@ -7,16 +7,34 @@ compatibility_date = "2026-07-27"
 
 # KV namespace for storing activated emails
 # Usage: bind to EMAILS_KV for read/write access
-# How to create: 
+# How to create:
 #   1. Go to Cloudflare Dashboard → Workers & Pages → KV
 #   2. Create a new namespace named "ZEPHYR_EMAILS_KV"
 #   3. Copy the namespace ID and paste below
-#   4. Then run: wrangler kv namespace create ZEPHYR_EMAILS_KV
-#      (Or create via Dashboard and manually paste ID here)
 [[kv_namespaces]]
 binding = "EMAILS_KV"
 id = "98f8223fb0d441ff9c60a20f79eb98a2"   # ← TODO: Replace with actual KV namespace ID
 
+# KV namespace for Paddle webhook event idempotency keys (Phase 4 阶段 C)
+# How to create:
+#   1. Go to Cloudflare Dashboard → Workers & Pages → KV
+#   2. Create a new namespace named "ZEPHYR_WEBHOOK_EVENTS_KV"
+#   3. Copy the namespace ID and paste below
+#   Then run: wrangler kv namespace create ZEPHYR_WEBHOOK_EVENTS_KV
+#     (Or create via Dashboard and manually paste ID here)
+[[kv_namespaces]]
+binding = "WEBHOOK_EVENTS_KV"
+id = "cf65a191228b4ebdb6e30e928f4e7eb9"   # ← TODO: Replace with actual KV namespace ID
+
+# Plain-text vars (NOT secrets — 价格 ID 不是机密，但仍建议确认后在后台核对)
+# Paddle 价格 ID 占位值 —— 收到真实价格 ID 后替换这三个值即可，无需改代码
+[vars]
+PADDLE_PRICE_MONTHLY = "pri_01kz1dmph6x1fak07ahkegqwjc"
+PADDLE_PRICE_YEARLY = "pri_01kz1drzhrq6gbkw7cet8xq61d"
+PADDLE_PRICE_LIFETIME = "pri_01kz1dydeq6fz55ybq9hv1w3kw"
+
 # Secrets (set via `wrangler secret put`):
 #   LICENSE_PRIVATE_KEY  — ES256 private key (PKCS#8 PEM)
 #   RESEND_API_KEY       — Resend API key for sending emails
+#   PADDLE_WEBHOOK_SECRET — Paddle Billing webhook endpoint secret key (pdl_ntfset_...)
+#     NEVER 写入代码文件或本文件；仅通过 wrangler secret put 注入

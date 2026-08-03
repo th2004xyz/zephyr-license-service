@@ -3,3 +3,7 @@ dist/
 .dev.vars
 *.log
 wrangler.toml.backup
+
+# Wrangler 本地开发状态（KV sqlite、构建缓存等）——不应提交到 git，
+# 否则本地联调数据 / 临时构建产物会进入仓库
+.wrangler/

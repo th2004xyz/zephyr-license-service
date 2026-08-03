@@ -22,7 +22,7 @@ import { SignJWT, importPKCS8 } from 'jose';
 // ---- Types ----
 
 export interface Env {
-  /** KV namespace for storing activated emails */
+  /** KV namespace for storing activated emails AND Pro customer/license records (customer:<email>) */
   EMAILS_KV: KVNamespace;
   /** KV namespace for Paddle webhook event idempotency keys */
   WEBHOOK_EVENTS_KV: KVNamespace;
@@ -315,8 +315,90 @@ async function getSigningKey(env: Env) {
 }
 
 // ============================================================
-// Paddle webhook 辅助函数
+// Paddle webhook 辅助函数（KV 记录读写）
 // ============================================================
+
+/** 客户记录中 License 的状态；退款/取消订阅只标记，不删除记录 */
+type CustomerRecordStatus = 'active' | 'refunded' | 'canceled';
+
+interface CustomerRecord {
+  email: string;
+  licenseType: 'subscription' | 'lifetime';
+  plan: 'monthly' | 'yearly' | 'lifetime';
+  licenseKey: string;
+  status: CustomerRecordStatus;
+  issuedAt: number;
+  revokedAt?: number;
+  updatedAt: number;
+}
+
+/** 客户在 EMAILS_KV 中的存储前缀：`customer:<email>`（小写规范化） */
+function customerKey(email: string): string {
+  return `customer:${email.trim().toLowerCase()}`;
+}
+
+/**
+ * 写入/更新客户记录（签发成功时调用）。
+ * - 邮箱一律小写规范化，保证退款/取消事件能按同一 key 命中；
+ * - 不删除已有记录，只覆盖字段；每次签发新 Key 都会更新 licenseKey。
+ */
+async function upsertCustomerRecord(
+  env: Env,
+  email: string,
+  params: {
+    licenseType: 'subscription' | 'lifetime';
+    plan: 'monthly' | 'yearly' | 'lifetime';
+    token: string;
+    status: CustomerRecordStatus;
+  },
+): Promise<void> {
+  const now = Date.now();
+  const key = customerKey(email);
+  let record: CustomerRecord;
+
+  const raw = await env.EMAILS_KV.get(key).catch(() => null);
+  if (raw) {
+    try {
+      record = { ...(JSON.parse(raw) as CustomerRecord), ...params, licenseKey: params.token, email, updatedAt: now };
+    } catch {
+      // 旧记录损坏时按新记录重建，不阻断主流程
+      record = { email, ...params, licenseKey: params.token, issuedAt: now, updatedAt: now };
+    }
+  } else {
+    record = { email, ...params, licenseKey: params.token, issuedAt: now, updatedAt: now };
+  }
+
+  await env.EMAILS_KV.put(key, JSON.stringify(record));
+}
+
+/**
+ * 标记客户记录状态（退款/取消订阅时调用）。
+ * - 只改 status 与 revokedAt，不删除记录、不吊销已签发 Key；
+ * - 找不到记录时返回 false（调用方记录 warning，不抛异常）。
+ */
+async function markCustomerStatus(
+  env: Env,
+  email: string,
+  status: 'refunded' | 'canceled',
+): Promise<boolean> {
+  const key = customerKey(email);
+  const raw = await env.EMAILS_KV.get(key);
+  if (!raw) return false;
+
+  let record: CustomerRecord;
+  try {
+    record = JSON.parse(raw) as CustomerRecord;
+  } catch {
+    // 记录损坏：无法标记，按未找到处理（只告警）
+    return false;
+  }
+
+  record.status = status;
+  record.revokedAt = Date.now();
+  record.updatedAt = Date.now();
+  await env.EMAILS_KV.put(key, JSON.stringify(record));
+  return true;
+}
 
 /**
  * 业务逻辑【全部成功之后】写入 webhook 幂等去重键。
@@ -478,13 +560,20 @@ app.post('/activate-free', async (c) => {
  *                                            → 月付/年付
  *                                          → 无 subscription_id 的一次性购买
  *                                            → 终身版
+ *   - transaction.refunded                → 退款：将对应客户记录标记 status='refunded'
+ *   - subscription.canceled               → 取消订阅：将对应客户记录标记 status='canceled'
  *
  * 说明：Paddle Billing 下订阅的初始支付也会产生 transaction.completed 事件
  * （同时携带 subscription_id），因此该分支必须同时兼容订阅与一次性购买，
  * 否则月付/年付的 transaction.completed 会被误判为 "ignored event"。
  *
- * 幂等：以 event_id 为键写入 WEBHOOK_EVENTS_KV；重复事件直接 200，
- *       不重复签发 License、不重复发邮件。
+ * 幂等（生产硬化 · 顺序 MUST）：以 `processed:${eventId}` 为去重键写入
+ * WEBHOOK_EVENTS_KV，TTL 30 天。
+ *   - 去重查询放在【验签 + 解析 event_id】之后、业务逻辑之前；
+ *   - 去重键写入必须放在【业务逻辑全部成功之后】（严禁一开始就写），
+ *     否则签名验证失败/价格不匹配/签发失败会导致 Paddle 的合法重试
+ *     被误判为重复而永远处理不了；
+ *   - 已存在的重复事件直接返回 200 "OK (duplicate)"，不重复执行任何业务。
  *
  * 响应策略：Paddle 要求尽快 200；无法识别的事件类型/价格 ID 返回
  *       200 + ignored（避免触发 Paddle 无限重试）。
@@ -527,7 +616,7 @@ app.post('/webhook/paddle', async (c) => {
     return c.json({ error: 'Invalid event payload' }, 400);
   }
 
-  // ---- 4. 幂等检查（验签后、业务逻辑前；存在 → 直接 200 不重复执行） ----
+  // ---- 4. 幂等检查（验签通过后、业务逻辑前；存在 → 直接 200 不重复执行） ----
   const idemKey = `processed:${eventId}`;
   let isDuplicate = false;
   try {
@@ -544,16 +633,15 @@ app.post('/webhook/paddle', async (c) => {
     return c.json({ received: true, duplicate: true, message: 'OK (duplicate)' });
   }
 
-  // ---- 5. 按事件类型分流：识别订阅 vs 终身版 ----
+  // ---- 5. 按事件类型分流 ----
   // Paddle Billing 下 transaction.completed 同时覆盖两类交易：
   //   - 一次性购买（无 subscription_id）→ 终身版
   //   - 订阅的首笔支付/续费（有 subscription_id）→ 月付/年付
   // 因此 subscription.activated 与带 subscription_id 的 transaction.completed
   // 都必须比对月付/年付价格 ID；否则月付/年付的 transaction.completed
-  // 会落入下方 "ignored event" 分支（这正是本次修复的问题）。
+  // 会落入下方 "ignored event" 分支（这正是上次修复的问题）。
   let plan: 'monthly' | 'yearly' | 'lifetime' | null = null;
   let licenseType: 'subscription' | 'lifetime' | null = null;
-  let customerEmail: string | undefined;
 
   // 统一从事件中提取 items[0].price.id 并清理（去引号、去空白）
   const priceId = extractPriceIdFromEvent(event);
@@ -564,7 +652,7 @@ app.post('/webhook/paddle', async (c) => {
   const lifetimeId = getResolvedPriceId(env.PADDLE_PRICE_LIFETIME, PADDLE_PRICE_LIFETIME_PLACEHOLDER);
 
   if (eventType === 'subscription.activated') {
-    customerEmail = event?.data?.custom_data?.email || event?.data?.email;
+    const customerEmail = event?.data?.custom_data?.email || event?.data?.email;
     if (priceId === monthlyId) {
       plan = 'monthly';
       licenseType = 'subscription';
@@ -572,8 +660,62 @@ app.post('/webhook/paddle', async (c) => {
       plan = 'yearly';
       licenseType = 'subscription';
     }
-  } else if (eventType === 'transaction.completed') {
-    customerEmail = event?.data?.customer?.email;
+    if (!plan) {
+      // 无法识别的事件类型/价格：记录日志但返回 200（避免触发 Paddle 重试风暴）
+      console.log(
+        '[webhook-paddle] ignored event (type or price not matched):',
+        eventType,
+        'priceId=' + JSON.stringify(priceId),
+        'expected monthly=' + JSON.stringify(monthlyId),
+        'yearly=' + JSON.stringify(yearlyId),
+        'lifetime=' + JSON.stringify(lifetimeId),
+      );
+      return c.json({ received: true, ignored: true });
+    }
+
+    // ---- 6a. 订阅首笔支付成功（subscription.activated）→ 签发 License ----
+    const token = await issueProLicense(env, {
+      plan,
+      licenseType: 'subscription',
+      email: customerEmail,
+    }).catch((err) => {
+      console.error('[webhook-paddle] license issuance failed:', eventId, plan, err);
+      // 不写去重键 → 允许 Paddle 重试该事件；重新签发新 Key
+      return null;
+    });
+    if (!token) {
+      return c.json({ error: 'License issuance failed' }, 500);
+    }
+
+    // 写入/更新客户记录（含最新 License Key 与 status='active'）
+    if (customerEmail) {
+      await upsertCustomerRecord(env, customerEmail, {
+        licenseType: 'subscription',
+        plan,
+        token,
+        status: 'active',
+      });
+    } else {
+      console.warn('[webhook-paddle] no customer email in subscription.activated:', eventId);
+    }
+
+    // 发送"购买成功"邮件（不阻塞响应；waitUntil 确保邮件任务跑完不被回收）
+    if (customerEmail) {
+      c.executionCtx.waitUntil(
+        sendPurchaseEmail(env, customerEmail, token, plan).catch((err) => {
+          console.error('[webhook-paddle] failed to send purchase email:', eventId, customerEmail, err);
+        }),
+      );
+    }
+
+    // 业务全部成功后落去重键
+    await markEventProcessed(env, eventId, eventType, plan);
+    console.log('[webhook-paddle] processed:', eventId, eventType, plan);
+    return c.json({ received: true });
+  }
+
+  if (eventType === 'transaction.completed') {
+    const customerEmail = event?.data?.customer?.email;
     const isOneTime = !event?.data?.subscription_id;
     if (isOneTime) {
       // 一次性购买 → 终身版
@@ -591,51 +733,109 @@ app.post('/webhook/paddle', async (c) => {
         licenseType = 'subscription';
       }
     }
-  }
+    if (!plan) {
+      // 无法识别的事件类型/价格：记录日志但返回 200（避免触发 Paddle 重试风暴）
+      console.log(
+        '[webhook-paddle] ignored event (type or price not matched):',
+        eventType,
+        'priceId=' + JSON.stringify(priceId),
+        'expected monthly=' + JSON.stringify(monthlyId),
+        'yearly=' + JSON.stringify(yearlyId),
+        'lifetime=' + JSON.stringify(lifetimeId),
+      );
+      return c.json({ received: true, ignored: true });
+    }
 
-  if (!plan || !licenseType) {
-    // 无法识别的事件类型/价格：记录日志但返回 200（避免触发 Paddle 重试风暴）
-    console.log(
-      '[webhook-paddle] ignored event (type or price not matched):',
-      eventType,
-      'priceId=' + JSON.stringify(priceId),
-      'expected monthly=' + JSON.stringify(monthlyId),
-      'yearly=' + JSON.stringify(yearlyId),
-      'lifetime=' + JSON.stringify(lifetimeId),
-    );
-    return c.json({ received: true, ignored: true });
-  }
-
-  // ---- 5. 签发 License ----
-  let token: string;
-  try {
-    token = await issueProLicense(env, {
+    // ---- 6b. 交易完成 → 签发 License ----
+    const token = await issueProLicense(env, {
       plan,
-      licenseType,
+      licenseType: licenseType as 'subscription' | 'lifetime',
       email: customerEmail,
+    }).catch((err) => {
+      console.error('[webhook-paddle] license issuance failed:', eventId, plan, err);
+      // 不写去重键 → 允许 Paddle 重试该事件；重新签发新 Key
+      return null;
     });
-  } catch (err) {
-    console.error('[webhook-paddle] license issuance failed:', eventId, plan, err);
-    // 不写去重键 → 允许 Paddle 重试该事件；重新签发新 Key
-    return c.json({ error: 'License issuance failed' }, 500);
+    if (!token) {
+      return c.json({ error: 'License issuance failed' }, 500);
+    }
+
+    // 写入/更新客户记录（含最新 License Key 与 status='active'）
+    if (customerEmail) {
+      await upsertCustomerRecord(env, customerEmail, {
+        licenseType: licenseType as 'subscription' | 'lifetime',
+        plan,
+        token,
+        status: 'active',
+      });
+    } else {
+      console.warn('[webhook-paddle] no customer email in transaction.completed:', eventId);
+    }
+
+    // 发送"购买成功"邮件（不阻塞响应；waitUntil 确保邮件任务跑完不被回收）
+    if (customerEmail) {
+      c.executionCtx.waitUntil(
+        sendPurchaseEmail(env, customerEmail, token, plan).catch((err) => {
+          console.error('[webhook-paddle] failed to send purchase email:', eventId, customerEmail, err);
+        }),
+      );
+    }
+
+    // 业务全部成功后落去重键
+    await markEventProcessed(env, eventId, eventType, plan);
+    console.log('[webhook-paddle] processed:', eventId, eventType, plan);
+    return c.json({ received: true });
   }
 
-  // ---- 6. 记录幂等键（业务全部成功后落盘；TTL 30 天） ----
-  await markEventProcessed(env, eventId, eventType, plan);
-
-  // ---- 7. 发送"购买成功"邮件（不阻塞响应；waitUntil 确保邮件任务跑完不被回收） ----
-  if (customerEmail) {
-    c.executionCtx.waitUntil(
-      sendPurchaseEmail(env, customerEmail, token, plan).catch((err) => {
-        console.error('[webhook-paddle] failed to send purchase email:', eventId, customerEmail, err);
-      }),
-    );
-  } else {
-    console.warn('[webhook-paddle] no customer email in event, skipped email:', eventId);
+  if (eventType === 'transaction.refunded') {
+    // ---- 6c. 退款 → 仅标记客户记录 status='refunded'，不删除记录/不吊销（本轮只做后端标记） ----
+    const customerEmail = event?.data?.customer?.email;
+    if (!customerEmail) {
+      console.warn('[webhook-paddle] transaction.refunded: no customer email in event:', eventId);
+      return c.json({ received: true });
+    }
+    const updated = await markCustomerStatus(env, customerEmail, 'refunded');
+    if (!updated) {
+      // 找不到对应客户记录：只告警，不抛异常导致整个请求失败
+      console.warn(
+        '[webhook-paddle] transaction.refunded: customer record not found (warning only):',
+        eventId,
+        customerEmail,
+      );
+    } else {
+      console.log('[webhook-paddle] processed:', eventId, eventType, 'refunded');
+    }
+    // 标记已处理（退款事件同样幂等）
+    await markEventProcessed(env, eventId, eventType, null);
+    return c.json({ received: true });
   }
 
-  console.log('[webhook-paddle] processed:', eventId, eventType, plan);
-  return c.json({ received: true });
+  if (eventType === 'subscription.canceled') {
+    // ---- 6d. 取消订阅 → 仅标记客户记录 status='canceled'，不删除记录（本轮只做后端标记） ----
+    const customerEmail = event?.data?.customer?.email || event?.data?.custom_data?.email;
+    if (!customerEmail) {
+      console.warn('[webhook-paddle] subscription.canceled: no customer email in event:', eventId);
+      return c.json({ received: true });
+    }
+    const updated = await markCustomerStatus(env, customerEmail, 'canceled');
+    if (!updated) {
+      // 找不到对应客户记录：只告警，不抛异常导致整个请求失败
+      console.warn(
+        '[webhook-paddle] subscription.canceled: customer record not found (warning only):',
+        eventId,
+        customerEmail,
+      );
+    } else {
+      console.log('[webhook-paddle] processed:', eventId, eventType, 'canceled');
+    }
+    // 标记已处理（取消事件同样幂等）
+    await markEventProcessed(env, eventId, eventType, null);
+    return c.json({ received: true });
+  }
+
+  // 其他事件类型：忽略并返回 200（避免触发 Paddle 重试风暴）
+  console.log('[webhook-paddle] ignored event (unknown type):', eventType, eventId);
+  return c.json({ received: true, ignored: true });
 });
 
 // ============================================================

@@ -27,11 +27,11 @@ binding = "WEBHOOK_EVENTS_KV"
 id = "cf65a191228b4ebdb6e30e928f4e7eb9"   # ← TODO: Replace with actual KV namespace ID
 
 # Plain-text vars (NOT secrets — 价格 ID 不是机密，但仍建议确认后在后台核对)
-# Paddle 价格 ID 占位值 —— 收到真实价格 ID 后替换这三个值即可，无需改代码
+# Paddle Live 价格 ID（2026-08-03 生效）
 [vars]
-PADDLE_PRICE_MONTHLY = "pri_01kz1dmph6x1fak07ahkegqwjc"
-PADDLE_PRICE_YEARLY = "pri_01kz1drzhrq6gbkw7cet8xq61d"
-PADDLE_PRICE_LIFETIME = "pri_01kz1dydeq6fz55ybq9hv1w3kw"
+PADDLE_PRICE_MONTHLY = "pri_01kz3h5a7dfjsve1s8anncywcy"
+PADDLE_PRICE_YEARLY = "pri_01kz3h67j3d5gxmbtxzpn2mcdx"
+PADDLE_PRICE_LIFETIME = "pri_01kz3h91wd78pe68cqqqxnk144"
 
 # Secrets (set via `wrangler secret put`):
 #   LICENSE_PRIVATE_KEY  — ES256 private key (PKCS#8 PEM)
